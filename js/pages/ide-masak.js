@@ -12,6 +12,8 @@ import { escapeHtml } from '../utils/format.js';
 
 let isGeneratingRecipes = false;
 let isFetchingMore = false;
+let selectedCategoryFilter = 'semua';
+let selectedFokusBahan = '';
 const BATCH_SIZE = 3;
 let displayedCount = 3;
 
@@ -199,16 +201,65 @@ export function renderIdeMasakPage() {
           </div>
         </section>
 
-        <!-- Recipes Section Header (Hapus tombol redundan, hanya header bersih) -->
+        <!-- Recipes Section Header -->
         <div class="flex items-center justify-between">
           <div>
             <h2 class="text-base font-bold text-slate-900">Rekomendasi Menu</h2>
             <p class="text-[11px] text-slate-500">Disesuaikan dengan stok nyata saat ini</p>
           </div>
           ${currentRecipes.length > 0 ? `
-            <span class="text-[11px] font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">
-              Tampil ${visibleRecipes.length} dari ${currentRecipes.length}
+            <div class="flex items-center gap-1.5">
+              <span class="text-[11px] font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">
+                Tampil ${visibleRecipes.length} dari ${currentRecipes.length}
+              </span>
+              <button id="btn-regenerate-filtered" title="Racik Ulang Menu Sesuai Preferensi" class="h-7 px-2.5 rounded-lg bg-emerald-50 text-emerald-800 hover:bg-emerald-100 font-bold text-[11px] flex items-center gap-1 border border-emerald-200 active:scale-95 transition">
+                <span class="material-symbols-outlined text-[14px]">refresh</span>
+                <span>Racik Ulang</span>
+              </button>
+            </div>
+          ` : ''}
+        </div>
+
+        <!-- Filter Preferensi & Fokus Bahan Bar -->
+        <div class="bg-white rounded-2xl p-3 border border-slate-100 shadow-xs space-y-2.5">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+              <span class="material-symbols-outlined text-emerald-800 text-[18px]">tune</span>
+              <span>Preferensi Menu:</span>
             </span>
+            ${selectedCategoryFilter !== 'semua' || selectedFokusBahan ? `
+              <button id="btn-reset-filter" class="text-[11px] font-semibold text-emerald-800 hover:underline">Reset</button>
+            ` : ''}
+          </div>
+
+          <!-- Category Chips -->
+          <div class="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar text-xs">
+            ${[
+              { id: 'semua', label: '✨ Semua' },
+              { id: 'makanan', label: '🍽️ Makanan Utama' },
+              { id: 'kuah', label: '🍲 Sup & Kuah' },
+              { id: 'minuman', label: '🥤 Minuman' },
+              { id: 'camilan', label: '🍰 Camilan' }
+            ].map(cat => `
+              <button type="button" data-category="${cat.id}" class="category-chip shrink-0 px-3 py-1.5 rounded-full font-bold transition active:scale-95 ${
+                selectedCategoryFilter === cat.id
+                  ? 'bg-emerald-800 text-white shadow-xs'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }">
+                ${cat.label}
+              </button>
+            `).join('')}
+          </div>
+
+          <!-- Focus Ingredient Selection -->
+          ${allStok.length > 0 ? `
+            <div class="pt-0.5 flex items-center gap-2 border-t border-slate-50">
+              <label for="select-fokus-bahan" class="text-[11px] font-semibold text-slate-500 shrink-0">Bahan Wajib:</label>
+              <select id="select-fokus-bahan" class="flex-1 bg-slate-50 border border-slate-200 text-slate-700 text-xs rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary">
+                <option value="">Gunakan bahan secara bebas</option>
+                ${allStok.map(b => `<option value="${escapeHtml(b.nama)}" ${selectedFokusBahan === b.nama ? 'selected' : ''}>Wajib olah: ${escapeHtml(b.nama)}</option>`).join('')}
+              </select>
+            </div>
           ` : ''}
         </div>
 
@@ -468,8 +519,32 @@ export function renderIdeMasakPage() {
       });
     });
 
-    // Primary Single Button: "Buat Rekomendasi Menu"
-    document.getElementById('btn-primary-generate')?.addEventListener('click', async () => {
+    // Category chips selection
+    mainEl.querySelectorAll('.category-chip').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const cat = btn.getAttribute('data-category');
+        if (selectedCategoryFilter !== cat) {
+          selectedCategoryFilter = cat;
+          renderContent();
+        }
+      });
+    });
+
+    // Focus ingredient selection
+    document.getElementById('select-fokus-bahan')?.addEventListener('change', (e) => {
+      selectedFokusBahan = e.target.value;
+      renderContent();
+    });
+
+    // Reset filter button
+    document.getElementById('btn-reset-filter')?.addEventListener('click', () => {
+      selectedCategoryFilter = 'semua';
+      selectedFokusBahan = '';
+      renderContent();
+    });
+
+    // Helper function to trigger recipe generation
+    const handleGenerateRecipes = async () => {
       if (totalBahan === 0) {
         showToast('Stok bahan kosong. Tambahkan atau pindai bahan terlebih dahulu.', 'warning');
         return;
@@ -485,6 +560,9 @@ export function renderIdeMasakPage() {
       isGeneratingRecipes = true;
       renderContent();
 
+      const filterDesc = selectedCategoryFilter !== 'semua' ? `kategori ${selectedCategoryFilter}` : 'semua kategori';
+      const fokusDesc = selectedFokusBahan ? ` (Fokus: ${selectedFokusBahan})` : '';
+
       ModalService.open(`
         <div class="py-3 flex flex-col items-center text-center relative">
           <div class="w-full flex justify-end">
@@ -499,7 +577,7 @@ export function renderIdeMasakPage() {
 
           <h3 class="font-headline-sm text-base font-bold text-on-surface mt-4">⏳ Meracik menu...</h3>
           <p class="text-xs text-on-surface-variant max-w-xs mt-1.5 leading-relaxed">
-            Menyesuaikan stok ${totalBahan} bahan makanan dan bumbu dapur untuk menyusun menu praktis lezat.
+            Menyesuaikan stok ${totalBahan} bahan untuk ${filterDesc}${fokusDesc}.
           </p>
 
           <div class="w-full mt-6 flex flex-col gap-2">
@@ -518,7 +596,10 @@ export function renderIdeMasakPage() {
       });
 
       try {
-        const prompt = buildPromptRekomendasiMasak(allStok, []);
+        const prompt = buildPromptRekomendasiMasak(allStok, [], {
+          kategori: selectedCategoryFilter,
+          fokusBahan: selectedFokusBahan
+        });
         const result = await GeminiService.generateRecipes(prompt, true);
 
         ModalService.close();
@@ -561,7 +642,7 @@ export function renderIdeMasakPage() {
             renderContent();
           }
         } else {
-          showToast('Tidak ada menu yang cocok. Coba tambahkan lebih banyak bahan.', 'info');
+          showToast('Tidak ada menu yang cocok. Coba sesuaikan filter kategori atau bahan.', 'info');
           if (store.getState().activeTab === 'ide-masak') {
             renderContent();
           }
@@ -575,7 +656,11 @@ export function renderIdeMasakPage() {
           renderContent();
         }
       }
-    });
+    };
+
+    // Primary & Regenerate Button Handlers
+    document.getElementById('btn-primary-generate')?.addEventListener('click', handleGenerateRecipes);
+    document.getElementById('btn-regenerate-filtered')?.addEventListener('click', handleGenerateRecipes);
 
     // "Cari Rekomendasi Lainnya" Button (Saat kartu habis dan ingin menu baru tanpa duplikat)
     document.getElementById('btn-fetch-more-recipes')?.addEventListener('click', async () => {
@@ -591,7 +676,10 @@ export function renderIdeMasakPage() {
 
       try {
         const existingNames = currentRecipes.map(r => r.nama);
-        const prompt = buildPromptRekomendasiMasak(allStok, existingNames);
+        const prompt = buildPromptRekomendasiMasak(allStok, existingNames, {
+          kategori: selectedCategoryFilter,
+          fokusBahan: selectedFokusBahan
+        });
         const result = await GeminiService.generateRecipes(prompt, true);
 
         isFetchingMore = false;

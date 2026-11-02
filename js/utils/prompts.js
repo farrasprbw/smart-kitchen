@@ -54,7 +54,8 @@ Output dalam format JSON:
 Jawab HANYA dengan JSON valid.`;
 }
 
-export function buildPromptRekomendasiMasak(daftarStok, excludeNames = []) {
+export function buildPromptRekomendasiMasak(daftarStok, excludeNames = [], options = {}) {
+  const { kategori = 'semua', fokusBahan = '' } = options;
   const stokStr = daftarStok && daftarStok.length > 0
     ? daftarStok.map(b => `- ${b.nama}: ${b.jumlah ?? '?'} ${b.satuan || ''}${b.catatan ? ` (${b.catatan})` : ''}`).join('\n')
     : '(Stok bahan utama kosong, berikan rekomendasi menu kreatif dari bahan umum rumahan)';
@@ -63,11 +64,27 @@ export function buildPromptRekomendasiMasak(daftarStok, excludeNames = []) {
     ? `\nMENU YANG SUDAH PERNAH DIREKOMENDASIKAN (JANGAN DIREKOMENDASIKAN ULANG / JANGAN DUPLIKAT):\n${excludeNames.map(n => `- ${n}`).join('\n')}\nPASTIKAN SEMUA MENU BARU BERIKUT TIDAK ADA YANG SAMA/MIRIP DENGAN DAFTAR DI ATAS!`
     : '';
 
+  let kategoriConstraint = '';
+  if (kategori === 'makanan') {
+    kategoriConstraint = `\nBATASAN TIPE MENU (WAJIB DIIKUTI):\nUser HANYA ingin MAKANAN UTAMA / LAUK / HIDANGAN GURIH (tumis, goreng, bakar, olahan nasi, pasta/mie gurih). DILARANG KERAS merekomendasikan minuman, es, jus, atau dessert manis. Jika ada bahan serbaguna seperti susu evaporasi, santan, atau keju, olah menjadi hidangan gurih (misal: Soto Betawi, gulai tanpa santan, sup krim, creamy pasta, atau tumisan saus gurih).`;
+  } else if (kategori === 'kuah') {
+    kategoriConstraint = `\nBATASAN TIPE MENU (WAJIB DIIKUTI):\nUser HANYA ingin masakan BERKUAH / SUP / SOTO / GULAI / SAYUR ASEM / LODEH / KUAH KALDU. DILARANG merekomendasikan hidangan kering atau minuman manis. Jika ada susu evaporasi atau santan, manfaatkan untuk kuah creamy gurih.`;
+  } else if (kategori === 'minuman') {
+    kategoriConstraint = `\nBATASAN TIPE MENU (WAJIB DIIKUTI):\nUser HANYA ingin aneka MINUMAN SEGAR / HANGAT / ES / JUS / KOPI / TEH / SMOOTHIE. DILARANG merekomendasikan makanan berat atau lauk gurih.`;
+  } else if (kategori === 'camilan') {
+    kategoriConstraint = `\nBATASAN TIPE MENU (WAJIB DIIKUTI):\nUser HANYA ingin CAMILAN / KUDAPAN / DESSERT / KUE / PUDING / ROTI / SNACK SANTAI.`;
+  }
+
+  let fokusPrompt = '';
+  if (fokusBahan && fokusBahan.trim()) {
+    fokusPrompt = `\nFOKUS BAHAN UTAMA (WAJIB DIGUNAKAN):\nUser secara spesifik memilih "${fokusBahan.trim()}" sebagai bahan utama yang WAJIB dimanfaatkan dan ditonjolkan dalam setiap resep rekomendasi.`;
+  }
+
   return `Kamu adalah chef rumahan Indonesia yang kreatif, praktis, dan ahli zero-waste cooking.
 
 STOK BAHAN UTAMA TERSEDIA SAAT INI (HASIL SCAN):
 ${stokStr}
-${excludePrompt}
+${excludePrompt}${kategoriConstraint}${fokusPrompt}
 
 ASUMSI BUMBU DASAR DAPUR:
 User SUDAH MEMILIKI bumbu-bumbu dasar dapur umum di rumah (seperti garam, gula, minyak goreng, bawang merah, bawang putih, cabai, merica/lada, kecap manis, kecap asin, saus tiram, kaldu bubuk, dll). User HANYA memindai bahan makanan utama. Manfaatkan stok bahan utama hasil scan di atas dan kombinasikan secara wajar dengan bumbu dasar dapur standar untuk menghasilkan hidangan yang enak.
