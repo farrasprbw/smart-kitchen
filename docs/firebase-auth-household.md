@@ -1,8 +1,15 @@
 # Firebase Auth (Google) + Household — Dapur Pintar
 
-Status: implementasi di branch `feat/firebase-auth-household`, belum di-deploy.
-Rules yang berlaku saat ini tetap `firestore.rules` (darurat). Draft rules baru
-ada di `firestore.rules.household`.
+Status: ter-merge ke `main` (PR #1), provider Google aktif, rules transisi
+terpublish, web ter-deploy. Uji live 26 Des 2026 menemukan bug provisioning:
+rule `users/{uid}` menggabungkan `get` dengan validasi `request.resource.data`,
+padahal pada operasi get `request.resource` bernilai null sehingga get profil
+selalu ditolak dan household tidak pernah dibuat. Perbaikan ada di branch
+`fix/household-provisioning`: rule get dipisah, jalur gabung undangan tidak lagi
+membaca dokumen household (belum anggota = tidak boleh get), ganti akun
+membuang household akun sebelumnya, dan error provisioning tampil di
+Pengaturan dengan tombol Coba Lagi. Rules transisi hasil perbaikan harus
+di-publish ulang agar provisioning jalan.
 
 ## Cara kerja
 

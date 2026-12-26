@@ -42,8 +42,13 @@ service cloud.firestore {
     }
 
     // Profil pengguna: hanya pemilik akun.
+    // PENTING: get dipisah dari create/update. Pada operasi get,
+    // request.resource bernilai null, jadi validasi request.resource.data
+    // di rule get membuat evaluasi error dan get selalu ditolak
+    // (bug provisioning 26 Des 2026: profil terbuat, household tidak).
     match /users/{uid} {
-      allow get, create, update: if signedIn() && request.auth.uid == uid
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
         && (!('householdId' in request.resource.data)
             || request.resource.data.householdId is string);
       allow list, delete: if false;

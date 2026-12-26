@@ -64,8 +64,11 @@ export class FirebaseService {
         authReadyPromise = new Promise((resolve) => {
           let first = true;
           onAuthStateChanged(auth, (user) => {
+            const previousUid = currentUser?.uid || null;
             currentUser = user || null;
-            if (!currentUser) {
+            // Ganti akun (termasuk keluar) harus membuang household akun
+            // sebelumnya, agar data dapur akun lama tidak terbawa.
+            if ((currentUser?.uid || null) !== previousUid) {
               currentHousehold = null;
               householdPromise = null;
             }
@@ -353,38 +356,49 @@ export class FirebaseService {
     const inviteRef = doc(db, 'invites', code);
     const userRef = doc(db, 'users', uid);
 
-    const householdId = await runTransaction(db, async (tx) => {
-      const inviteSnap = await tx.get(inviteRef);
-      if (!inviteSnap.exists()) {
-        throw new Error('Kode undangan tidak ditemukan.');
-      }
-      const invite = inviteSnap.data();
-      if (invite.usedBy && invite.usedBy !== uid) {
-        throw new Error('Kode undangan sudah dipakai orang lain. Minta kode baru ke pemilik dapur.');
-      }
-      if (isInviteExpired(invite)) {
-        throw new Error('Kode undangan sudah kedaluwarsa. Minta kode baru ke pemilik dapur.');
-      }
-      const householdRef = doc(db, 'households', invite.householdId);
-      const householdSnap = await tx.get(householdRef);
-      if (!householdSnap.exists()) {
-        throw new Error('Dapur tujuan kode undangan tidak ditemukan.');
-      }
-      const household = householdSnap.data();
-      if (!household.members?.[uid]) {
-        // joinInviteCode dicatat agar rules bisa memverifikasi undangan yang dipakai.
+    let householdId;
+    try {
+      householdId = await runTransaction(db, async (tx) => {
+        const inviteSnap = await tx.get(inviteRef);
+        if (!inviteSnap.exists()) {
+          throw new Error('Kode undangan tidak ditemukan.');
+        }
+        const invite = inviteSnap.data();
+        if (invite.usedBy && invite.usedBy !== uid) {
+          throw new Error('Kode undangan sudah dipakai orang lain. Minta kode baru ke pemilik dapur.');
+        }
+        if (isInviteExpired(invite)) {
+          throw new Error('Kode undangan sudah kedaluwarsa. Minta kode baru ke pemilik dapur.');
+        }
+        // Sudah aktif di dapur tujuan (mis. pemilik memakai kodenya sendiri):
+        // tidak perlu transaksi bergabung dan kode tidak dikonsumsi.
+        const userSnap = await tx.get(userRef);
+        if (userSnap.exists() && userSnap.data().householdId === invite.householdId) {
+          return invite.householdId;
+        }
+        const householdRef = doc(db, 'households', invite.householdId);
+        // JANGAN membaca dokumen household di sini: rules hanya mengizinkan
+        // get untuk anggota, sedangkan pengguna yang bergabung belum anggota,
+        // jadi tx.get(householdRef) selalu permission-denied. Cukup update
+        // field members.{uid}; rules memverifikasi undangan lewat getAfter.
+        // joinInviteCode dicatat agar rules bisa memverifikasi undangan itu.
         tx.update(householdRef, {
-          members: { ...household.members, [uid]: 'member' },
+          [`members.${uid}`]: 'member',
           joinInviteCode: code,
           updatedAt: new Date().toISOString()
         });
+        if (!invite.usedBy) {
+          tx.update(inviteRef, { usedBy: uid, usedAt: new Date().toISOString() });
+        }
+        tx.set(userRef, { householdId: invite.householdId }, { merge: true });
+        return invite.householdId;
+      });
+    } catch (err) {
+      if (err?.code === 'permission-denied' || err?.code === 'not-found') {
+        throw new Error('Gagal bergabung. Kode undangan mungkin sudah dipakai, kedaluwarsa, atau dapur tujuannya tidak ada. Minta kode baru ke pemilik dapur.');
       }
-      if (!invite.usedBy) {
-        tx.update(inviteRef, { usedBy: uid, usedAt: new Date().toISOString() });
-      }
-      tx.set(userRef, { householdId: invite.householdId }, { merge: true });
-      return invite.householdId;
-    });
+      throw err;
+    }
 
     householdPromise = null;
     currentHousehold = await FirebaseService._loadHousehold(householdId);
