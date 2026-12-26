@@ -1,12 +1,11 @@
 rules_version = '2';
-
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /dapur_pintar_data/{document=**} {
-      allow read, write: if true;
-    }
-    match /{document=**} {
-      allow read, write: if request.time < timestamp.date(2026, 12, 31);
+    match /dapur_pintar_data/{docId} {
+      allow get, create, update: if
+        docId.matches('^user_[A-Za-z0-9_-]+_(stok|log_masak|log_belanja)$')
+        || docId.matches('^recipe_img_.+$');
+      allow list, delete: if false;
     }
   }
 }
