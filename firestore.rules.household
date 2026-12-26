@@ -1,0 +1,155 @@
+// Firestore Security Rules — target tahap 2 (Google Auth + household)
+// =====================================================================
+// FILE INI DRAFT. Rules yang sedang berlaku tetap firestore.rules
+// (rules darurat). Jangan publish file ini apa adanya sebelum urutan
+// transisi di bawah dijalankan, karena pengguna belum login dan aplikasi
+// versi lama akan kehilangan akses sinkronisasi legacy.
+//
+// URUTAN TRANSISI:
+// 1. Aktifkan provider Google di Firebase Console > Authentication,
+//    tambahkan authorized domains (domain web produksi + localhost).
+// 2. Publish rules TRANSISI: isi file ini DITAMBAH blok legacy di bagian
+//    bawah (hilangkan tanda komentar). Blok legacy memungkinkan aplikasi
+//    lama dan migrasi login pertama membaca dokumen dapur_pintar_data.
+// 3. Deploy web versi baru, rilis APK baru, beri masa transisi agar
+//    pengguna login dan datanya termigrasi ke household.
+// 4. Publish rules KETAT: isi file ini tanpa blok legacy.
+// 5. Setelah yakin tidak ada lagi yang bergantung, hapus dokumen legacy
+//    dapur_pintar_data/user_* lewat Firebase Console (manual, hati-hati).
+// Rollback selama transisi: publish kembali firestore.rules (darurat);
+// dokumen legacy tidak dihapus oleh proses migrasi.
+// =====================================================================
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function householdData(hid) {
+      return get(/databases/$(database)/documents/households/$(hid)).data;
+    }
+
+    function isMember(hid) {
+      return signedIn() && request.auth.uid in householdData(hid).members;
+    }
+
+    function isOwner(hid) {
+      return signedIn()
+        && householdData(hid).members.get(request.auth.uid, '') == 'owner';
+    }
+
+    // Profil pengguna: hanya pemilik akun.
+    match /users/{uid} {
+      allow get, create, update: if signedIn() && request.auth.uid == uid
+        && (!('householdId' in request.resource.data)
+            || request.resource.data.householdId is string);
+      allow list, delete: if false;
+    }
+
+    // Household (dapur bersama).
+    match /households/{hid} {
+      allow get: if isMember(hid);
+
+      // Pembuatan: pembuat harus owner dan satu-satunya anggota awal.
+      allow create: if signedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.members.keys().hasOnly([request.auth.uid])
+        && request.resource.data.members[request.auth.uid] == 'owner'
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() < 100;
+
+      // Update oleh owner (ganti nama / kelola anggota), owner tidak boleh berubah
+      // dan owner harus tetap menjadi anggota berperan owner.
+      // ATAU update bergabung: pengguna menambahkan dirinya sendiri sebagai
+      // member dengan kode undangan yang dalam transaksi yang sama ditandai
+      // terpakai olehnya (diverifikasi lewat getAfter pada dokumen invites).
+      allow update: if signedIn()
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && (
+          (
+            resource.data.members.get(request.auth.uid, '') == 'owner'
+            && request.resource.data.members.get(request.auth.uid, '') == 'owner'
+          )
+          ||
+          (
+            !(request.auth.uid in resource.data.members)
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['members', 'joinInviteCode', 'updatedAt'])
+            && request.resource.data.members.diff(resource.data.members).addedKeys()
+                 .hasOnly([request.auth.uid])
+            && request.resource.data.members.diff(resource.data.members).removedKeys().size() == 0
+            && request.resource.data.members.diff(resource.data.members).changedKeys().size() == 0
+            && request.resource.data.members[request.auth.uid] == 'member'
+            && request.resource.data.joinInviteCode is string
+            && getAfter(/databases/$(database)/documents/invites/$(request.resource.data.joinInviteCode)).data.householdId == hid
+            && getAfter(/databases/$(database)/documents/invites/$(request.resource.data.joinInviteCode)).data.usedBy == request.auth.uid
+            && getAfter(/databases/$(database)/documents/invites/$(request.resource.data.joinInviteCode)).data.expiresAtMs > request.time.toMillis()
+          )
+        );
+
+      allow list, delete: if false;
+
+      // Data dapur: hanya anggota, hanya tiga dokumen yang dikenal aplikasi.
+      match /data/{docId} {
+        allow get, create, update: if isMember(hid)
+          && docId in ['stok', 'log_masak', 'log_belanja'];
+        allow list, delete: if false;
+      }
+    }
+
+    // Kode undangan sekali pakai. ID dokumen = kode itu sendiri (10 karakter
+    // acak dari alfabet 32 simbol), jadi hanya yang tahu kode yang bisa membaca.
+    match /invites/{code} {
+      allow get: if signedIn();
+
+      // Hanya owner household tujuan yang boleh membuat undangan,
+      // berlaku maksimal 8 hari, dan harus belum terpakai.
+      allow create: if signedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.usedBy == null
+        && request.resource.data.householdId is string
+        && isOwner(request.resource.data.householdId)
+        && request.resource.data.expiresAtMs is number
+        && request.resource.data.expiresAtMs > request.time.toMillis()
+        && request.resource.data.expiresAtMs < request.time.toMillis() + 8 * 24 * 60 * 60 * 1000;
+
+      // Penukaran: hanya mengubah usedBy (null -> pengguna yang menukar)
+      // dan usedAt, sebelum kedaluwarsa. Field lain tidak boleh berubah.
+      allow update: if signedIn()
+        && resource.data.usedBy == null
+        && request.resource.data.usedBy == request.auth.uid
+        && resource.data.expiresAtMs > request.time.toMillis()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['usedBy', 'usedAt']);
+
+      allow list, delete: if false;
+    }
+
+    // Cache gambar resep bersama: khusus pengguna login, tervalidasi.
+    match /recipe_cache/{slug} {
+      allow get: if signedIn();
+      allow create, update: if signedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.slug == slug
+        && request.resource.data.imageUrl is string
+        && request.resource.data.imageUrl.size() < 900000;
+      allow list, delete: if false;
+    }
+
+    // -----------------------------------------------------------------
+    // BLOK LEGACY (hanya untuk rules TRANSISI, langkah 2 di atas).
+    // Hilangkan tanda komentar saat publish rules transisi, lalu hapus
+    // lagi saat publish rules ketat (langkah 4).
+    // -----------------------------------------------------------------
+    // match /dapur_pintar_data/{docId} {
+    //   allow get, create, update: if
+    //     docId.matches('^user_[A-Za-z0-9_-]+_(stok|log_masak|log_belanja)$')
+    //     || docId.matches('^recipe_img_.+$');
+    //   allow list, delete: if false;
+    // }
+  }
+}
