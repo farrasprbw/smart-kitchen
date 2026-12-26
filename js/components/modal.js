@@ -192,6 +192,7 @@ export class ModalService {
         }
 
         let household = FirebaseService.getHousehold();
+        let householdError = null;
         if (!household) {
           try {
             household = await FirebaseService.ensureHousehold({
@@ -202,8 +203,12 @@ export class ModalService {
                 log_belanja: StorageService.getLogBelanja()
               }
             });
+            if (!household) {
+              householdError = new Error('Dapur belum bisa disiapkan. Periksa koneksi internet lalu coba lagi.');
+            }
           } catch (err) {
             console.warn('Gagal menyiapkan household:', err);
+            householdError = err;
           }
         }
         if (!document.getElementById('account-section')) return;
@@ -221,9 +226,24 @@ export class ModalService {
             <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 shrink-0">Terhubung</span>
           </div>
           <p class="text-[11px] text-on-surface-variant mt-2">
-            Dapur: <strong class="text-on-surface">${escapeHtml(household?.name || 'Menyiapkan dapur…')}</strong>
+            Dapur: <strong class="text-on-surface">${escapeHtml(household?.name || 'Belum terhubung ke dapur')}</strong>
             ${household ? `· Peran: ${roleLabel}` : ''}
           </p>
+          ${householdError ? `
+            <div class="mt-2 p-2.5 rounded-xl bg-red-50 border border-red-200">
+              <p class="text-[11px] text-red-700 leading-relaxed">
+                Gagal menyiapkan dapur${householdError.code ? ` (${escapeHtml(householdError.code)})` : ''}.
+                ${householdError.code === 'permission-denied'
+                  ? 'Akses ditolak server. Coba lagi sebentar lagi; bila tetap gagal, hubungi pemilik dapur.'
+                  : escapeHtml(householdError.message || 'Coba lagi ya.')}
+              </p>
+              <button type="button" id="btn-retry-household"
+                class="w-full h-9 mt-2 rounded-xl bg-red-600 text-white font-bold text-xs flex items-center justify-center gap-2 active:scale-95 transition">
+                <span class="material-symbols-outlined text-[16px]">refresh</span>
+                <span>Coba Lagi</span>
+              </button>
+            </div>
+          ` : ''}
           ${household?.role === 'owner' ? `
             <button type="button" id="btn-create-invite"
               class="w-full h-10 mt-3 rounded-xl bg-surface-container-lowest border border-outline-variant text-on-surface font-bold text-xs flex items-center justify-center gap-2 active:scale-95 transition">
@@ -245,6 +265,11 @@ export class ModalService {
             <span>Keluar</span>
           </button>
         `;
+
+        document.getElementById('btn-retry-household')?.addEventListener('click', async (e) => {
+          e.currentTarget.disabled = true;
+          await renderAccountSection();
+        });
 
         document.getElementById('btn-create-invite')?.addEventListener('click', async (e) => {
           e.currentTarget.disabled = true;
