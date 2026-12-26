@@ -211,11 +211,22 @@ export class StorageService {
   }
 
   /**
-   * Menghasilkan key penyimpanan yang terisolasi per user
+   * Menghasilkan key penyimpanan yang terisolasi per user.
+   * Sudah login Google: per-uid Auth agar ganti akun tidak mencampur cache.
+   * Belum login: perilaku lama per ID profil lokal.
    */
+  static getUserKeyFor(baseKey, authUid) {
+    if (authUid) return `${baseKey}_auth_${authUid}`;
+    return `${baseKey}_${StorageService.getUserId()}`;
+  }
+
   static getUserKey(baseKey) {
-    const uid = StorageService.getUserId();
-    return `${baseKey}_${uid}`;
+    return StorageService.getUserKeyFor(baseKey, FirebaseService.getCurrentUser()?.uid);
+  }
+
+  /** ID pemilik data aktif: uid Auth bila login, ID profil lokal bila belum. */
+  static getActiveOwnerId() {
+    return FirebaseService.getCurrentUser()?.uid || StorageService.getUserId();
   }
 
   /**
@@ -300,9 +311,118 @@ export class StorageService {
       StorageService.set(settingsKey, currentSettings);
     }
 
-    // Trigger cloud synchronization immediately and attach realtime listener
-    StorageService.syncFromCloud();
-    StorageService.listenToRealtimeSync();
+    // Pantau status login Google. Callback pertama (login atau belum) yang
+    // memicu sinkronisasi cloud + listener realtime, agar jalur yang dipakai
+    // (household vs legacy) sesuai status auth yang sebenarnya.
+    if (!StorageService._authWatcherRegistered) {
+      StorageService._authWatcherRegistered = true;
+      FirebaseService.onAuthChange((user) => {
+        StorageService.handleAuthChange(user);
+      });
+    }
+  }
+
+  /**
+   * Menangani perubahan status login:
+   * - Login: siapkan cache lokal per-uid, pastikan household (termasuk migrasi
+   *   data legacy pada login pertama), lalu sinkron dari household.
+   * - Belum/keluar: kembali ke mode lokal + sinkronisasi legacy seperti semula.
+   */
+  static async handleAuthChange(user) {
+    const seq = (StorageService._authChangeSeq = (StorageService._authChangeSeq || 0) + 1);
+    try {
+      if (user) {
+        StorageService._prepareLocalDataForAuth(user.uid);
+        const localData = {
+          stok: StorageService.getStok(),
+          log_masak: StorageService.getLogMasak(),
+          log_belanja: StorageService.getLogBelanja()
+        };
+        await FirebaseService.ensureHousehold({
+          legacyId: StorageService.getUserId(),
+          localData
+        });
+        if (seq !== StorageService._authChangeSeq) return;
+        await StorageService.syncFromCloud();
+        await StorageService._pullLogsFromCloud(false);
+      } else {
+        await StorageService.syncFromCloud();
+      }
+      if (seq !== StorageService._authChangeSeq) return;
+      await StorageService.listenToRealtimeSync();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('dapur-stok-synced', { detail: StorageService.getStok() }));
+        window.dispatchEvent(new CustomEvent('dapur-auth-changed', { detail: { user } }));
+      }
+    } catch (e) {
+      console.warn('[StorageService] Gagal menangani perubahan login:', e);
+    }
+  }
+
+  /**
+   * Menyiapkan cache lokal per-uid saat login.
+   * Data lokal lama hanya diwariskan ke akun pertama yang login di perangkat ini;
+   * akun lain mulai dari kosong lalu terisi dari household-nya, agar data
+   * antar-akun di perangkat bersama tidak tercampur.
+   */
+  static _prepareLocalDataForAuth(authUid) {
+    const stokKey = StorageService.getUserKeyFor(CONFIG.STORAGE_KEYS.STOK, authUid);
+    if (StorageService.get(stokKey)) return;
+
+    const claimedBy = StorageService.get('dapur_pintar_local_data_claimed_by');
+    const pairs = [
+      [CONFIG.STORAGE_KEYS.STOK, { ...INITIAL_STOK, userId: authUid }],
+      [CONFIG.STORAGE_KEYS.LOG_MASAK, { ...INITIAL_LOG_MASAK }],
+      [CONFIG.STORAGE_KEYS.LOG_BELANJA, { ...INITIAL_LOG_BELANJA }],
+      [CONFIG.STORAGE_KEYS.SETTINGS, { ...INITIAL_SETTINGS, userId: authUid }]
+    ];
+    for (const [baseKey, fallback] of pairs) {
+      const authKey = StorageService.getUserKeyFor(baseKey, authUid);
+      if (StorageService.get(authKey)) continue;
+      const legacyValue = (!claimedBy || claimedBy === authUid)
+        ? StorageService.get(StorageService.getUserKeyFor(baseKey, null))
+        : null;
+      StorageService.set(authKey, legacyValue ? { ...legacyValue, userId: authUid } : fallback);
+    }
+    if (!claimedBy) {
+      StorageService.set('dapur_pintar_local_data_claimed_by', authUid);
+    }
+  }
+
+  /**
+   * Menarik log masak/belanja dari cloud.
+   * Tanpa force: hanya mengadopsi bila lokal kosong (menghindari kehilangan log lokal).
+   * Dengan force (baru gabung household): cloud household jadi sumber kebenaran.
+   */
+  static async _pullLogsFromCloud(force = false) {
+    const legacyId = StorageService.getUserId();
+    const targets = [
+      ['log_masak', CONFIG.STORAGE_KEYS.LOG_MASAK],
+      ['log_belanja', CONFIG.STORAGE_KEYS.LOG_BELANJA]
+    ];
+    for (const [type, baseKey] of targets) {
+      try {
+        const cloud = await FirebaseService.fetchLogFromCloud(type, legacyId);
+        if (!cloud || !Array.isArray(cloud.entries)) continue;
+        const local = StorageService.get(StorageService.getUserKey(baseKey), { entries: [] });
+        const localEmpty = !local.entries || local.entries.length === 0;
+        if (force || localEmpty) {
+          StorageService.set(StorageService.getUserKey(baseKey), cloud);
+        }
+      } catch (e) {
+        console.warn(`[StorageService] Gagal menarik ${type} dari cloud:`, e);
+      }
+    }
+  }
+
+  /** Dipanggil setelah bergabung ke household lain: stok & log mengikuti household baru. */
+  static async refreshAfterHouseholdChange() {
+    await StorageService.syncFromCloud(true);
+    await StorageService._pullLogsFromCloud(true);
+    await StorageService.listenToRealtimeSync();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('dapur-stok-synced', { detail: StorageService.getStok() }));
+    }
   }
 
   static async syncFromCloud(force = false) {
@@ -320,7 +440,7 @@ export class StorageService {
         if (force || cloudTime > localTime || (localEmpty && cloudHasData)) {
           cloudStok.kulkas = cloudStok.kulkas || [];
           cloudStok.dapur = cloudStok.dapur || [];
-          cloudStok.userId = uid;
+          cloudStok.userId = StorageService.getActiveOwnerId();
           StorageService.set(StorageService.getUserKey(CONFIG.STORAGE_KEYS.STOK), cloudStok);
           console.log(`Stok user [${uid}] berhasil disinkronkan dari Cloud Firestore`);
           window.dispatchEvent(new CustomEvent('dapur-stok-synced', { detail: cloudStok }));
@@ -345,7 +465,7 @@ export class StorageService {
         if (cloudStok && (Array.isArray(cloudStok.kulkas) || Array.isArray(cloudStok.dapur))) {
           cloudStok.kulkas = cloudStok.kulkas || [];
           cloudStok.dapur = cloudStok.dapur || [];
-          cloudStok.userId = uid;
+          cloudStok.userId = StorageService.getActiveOwnerId();
           StorageService.set(StorageService.getUserKey(CONFIG.STORAGE_KEYS.STOK), cloudStok);
           window.dispatchEvent(new CustomEvent('dapur-stok-synced', { detail: cloudStok }));
         }
@@ -410,13 +530,13 @@ export class StorageService {
 
   // Stok CRUD
   static getStok() {
-    return StorageService.get(StorageService.getUserKey(CONFIG.STORAGE_KEYS.STOK), { ...INITIAL_STOK, userId: StorageService.getUserId() });
+    return StorageService.get(StorageService.getUserKey(CONFIG.STORAGE_KEYS.STOK), { ...INITIAL_STOK, userId: StorageService.getActiveOwnerId() });
   }
 
   static saveStok(stokData) {
     const uid = StorageService.getUserId();
     stokData.lastUpdated = new Date().toISOString();
-    stokData.userId = uid;
+    stokData.userId = StorageService.getActiveOwnerId();
     const result = StorageService.set(StorageService.getUserKey(CONFIG.STORAGE_KEYS.STOK), stokData);
     // Background sync to Cloud Firestore per user
     FirebaseService.syncStokToCloud(stokData, uid);
@@ -524,6 +644,7 @@ export class StorageService {
       tanggal: new Date().toISOString(),
       ...entry
     });
+    log.lastUpdated = new Date().toISOString();
     StorageService.set(StorageService.getUserKey(CONFIG.STORAGE_KEYS.LOG_MASAK), log);
     FirebaseService.syncLogMasakToCloud(log, uid);
     return log;
@@ -542,6 +663,7 @@ export class StorageService {
       tanggal: new Date().toISOString(),
       ...entry
     });
+    log.lastUpdated = new Date().toISOString();
     StorageService.set(StorageService.getUserKey(CONFIG.STORAGE_KEYS.LOG_BELANJA), log);
     FirebaseService.syncLogBelanjaToCloud(log, uid);
     return log;
@@ -549,11 +671,11 @@ export class StorageService {
 
   // Settings
   static getSettings() {
-    return StorageService.get(StorageService.getUserKey(CONFIG.STORAGE_KEYS.SETTINGS), { ...INITIAL_SETTINGS, userId: StorageService.getUserId() });
+    return StorageService.get(StorageService.getUserKey(CONFIG.STORAGE_KEYS.SETTINGS), { ...INITIAL_SETTINGS, userId: StorageService.getActiveOwnerId() });
   }
 
   static saveSettings(settings) {
-    settings.userId = StorageService.getUserId();
+    settings.userId = StorageService.getActiveOwnerId();
     return StorageService.set(StorageService.getUserKey(CONFIG.STORAGE_KEYS.SETTINGS), settings);
   }
 }

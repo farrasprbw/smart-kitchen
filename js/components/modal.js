@@ -1,4 +1,6 @@
 // Bottom sheet & modal manager with Theme, Export/Import, & Manual Entry
+import { formatInviteCode } from '../utils/household.js';
+import { escapeHtml } from '../utils/format.js';
 
 export class ModalService {
   static open(contentOrOptions, options = {}) {
@@ -59,7 +61,10 @@ export class ModalService {
 
   // Preset: Settings Modal with Theme, Export/Import, and Clear Data
   static openSettings(onSave = null) {
-    import('../core/storage.js').then(({ StorageService }) => {
+    Promise.all([
+      import('../core/storage.js'),
+      import('../services/firebase.js')
+    ]).then(([{ StorageService }, { FirebaseService }]) => {
       const settings = StorageService.getSettings();
 
       const content = `
@@ -74,21 +79,14 @@ export class ModalService {
         </div>
 
         <form id="form-settings" class="mt-4 space-y-4">
-          <!-- Identitas Akun Pengguna Terisolasi -->
-          <div class="p-3 rounded-2xl bg-surface-container border border-outline-variant/40 flex items-center justify-between">
-            <div class="flex items-center gap-2">
-              <span class="material-symbols-outlined text-[18px] text-primary">person</span>
-              <div>
-                <span class="text-xs font-bold text-on-surface block">Profil Akun Mandiri</span>
-                <span class="text-[10px] font-mono text-on-surface-variant">${StorageService.getUserId()}</span>
-              </div>
-            </div>
-            <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">Tersimpan Otomatis</span>
+          <!-- Akun Google & Household -->
+          <div id="account-section" class="p-3 rounded-2xl bg-surface-container border border-outline-variant/40">
+            <span class="text-xs text-on-surface-variant">Memuat status akun…</span>
           </div>
 
           <div>
             <label class="block text-xs font-bold text-on-surface mb-1">Nama Panggilan</label>
-            <input type="text" id="setting-user-name" value="${settings.userName || 'Sari'}"
+            <input type="text" id="setting-user-name" value="${escapeHtml(settings.userName || 'Sari')}"
               class="w-full h-11 px-3.5 rounded-xl bg-surface-container border border-outline-variant text-on-surface text-sm focus:outline-none focus:ring-2 focus:ring-primary">
           </div>
 
@@ -148,6 +146,149 @@ export class ModalService {
       `;
 
       ModalService.open(content);
+
+      // Bagian akun Google & household (dirender async setelah status auth diketahui)
+      const renderAccountSection = async () => {
+        const section = document.getElementById('account-section');
+        if (!section) return;
+        const user = await FirebaseService.whenAuthReady();
+        if (!document.getElementById('account-section')) return;
+
+        if (!user) {
+          const native = FirebaseService.isNativeCapacitor();
+          section.innerHTML = `
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <span class="material-symbols-outlined text-[18px] text-primary">person</span>
+                <div>
+                  <span class="text-xs font-bold text-on-surface block">Mode Lokal</span>
+                  <span class="text-[10px] font-mono text-on-surface-variant">${escapeHtml(StorageService.getUserId())}</span>
+                </div>
+              </div>
+              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">Belum Login</span>
+            </div>
+            <p class="text-[11px] text-on-surface-variant mt-2 leading-relaxed">
+              Masuk dengan Google agar stok tersinkron aman dan bisa berbagi dapur dengan keluarga.
+              Tanpa login, aplikasi tetap bisa dipakai seperti biasa.
+            </p>
+            ${native ? '<p class="text-[11px] text-amber-700 mt-1">Login Google belum didukung di aplikasi Android. Silakan masuk lewat versi web Dapur Pintar.</p>' : ''}
+            <button type="button" id="btn-login-google" ${native ? 'disabled' : ''}
+              class="w-full h-11 mt-3 rounded-xl bg-primary text-on-primary font-bold text-xs flex items-center justify-center gap-2 active:scale-95 transition shadow-sm disabled:opacity-50">
+              <span class="material-symbols-outlined text-[18px]">login</span>
+              <span>Masuk dengan Google</span>
+            </button>
+          `;
+          document.getElementById('btn-login-google')?.addEventListener('click', async (e) => {
+            e.currentTarget.disabled = true;
+            try {
+              await FirebaseService.signInWithGoogle();
+              await renderAccountSection();
+            } catch (err) {
+              alert(err.message || 'Login Google gagal. Coba lagi ya.');
+              await renderAccountSection();
+            }
+          });
+          return;
+        }
+
+        let household = FirebaseService.getHousehold();
+        if (!household) {
+          try {
+            household = await FirebaseService.ensureHousehold({
+              legacyId: StorageService.getUserId(),
+              localData: {
+                stok: StorageService.getStok(),
+                log_masak: StorageService.getLogMasak(),
+                log_belanja: StorageService.getLogBelanja()
+              }
+            });
+          } catch (err) {
+            console.warn('Gagal menyiapkan household:', err);
+          }
+        }
+        if (!document.getElementById('account-section')) return;
+
+        const roleLabel = household?.role === 'owner' ? 'Pemilik' : 'Anggota';
+        section.innerHTML = `
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="material-symbols-outlined text-[18px] text-primary">account_circle</span>
+              <div class="min-w-0">
+                <span class="text-xs font-bold text-on-surface block truncate">${escapeHtml(user.displayName || 'Pengguna Google')}</span>
+                <span class="text-[10px] text-on-surface-variant block truncate">${escapeHtml(user.email || '')}</span>
+              </div>
+            </div>
+            <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 shrink-0">Terhubung</span>
+          </div>
+          <p class="text-[11px] text-on-surface-variant mt-2">
+            Dapur: <strong class="text-on-surface">${escapeHtml(household?.name || 'Menyiapkan dapur…')}</strong>
+            ${household ? `· Peran: ${roleLabel}` : ''}
+          </p>
+          ${household?.role === 'owner' ? `
+            <button type="button" id="btn-create-invite"
+              class="w-full h-10 mt-3 rounded-xl bg-surface-container-lowest border border-outline-variant text-on-surface font-bold text-xs flex items-center justify-center gap-2 active:scale-95 transition">
+              <span class="material-symbols-outlined text-[18px] text-primary">group_add</span>
+              <span>Buat Kode Undangan Keluarga</span>
+            </button>
+            <div id="invite-result" class="text-center mt-2"></div>
+          ` : ''}
+          <div class="flex gap-2 mt-3">
+            <input type="text" id="input-invite-code" placeholder="Kode undangan" autocomplete="off"
+              class="flex-1 h-10 px-3 rounded-xl bg-surface-container-lowest border border-outline-variant text-on-surface text-xs uppercase focus:outline-none focus:ring-2 focus:ring-primary">
+            <button type="button" id="btn-join-household"
+              class="h-10 px-4 rounded-xl bg-primary text-on-primary font-bold text-xs active:scale-95 transition shadow-sm">Gabung</button>
+          </div>
+          <p class="text-[10px] text-on-surface-variant mt-1">Bergabung akan mengalihkan dapur aktifmu ke dapur keluarga tujuan kode tersebut.</p>
+          <button type="button" id="btn-logout"
+            class="w-full h-10 mt-3 rounded-xl bg-red-50 border border-red-200 text-red-700 font-bold text-xs flex items-center justify-center gap-2 active:scale-95 transition">
+            <span class="material-symbols-outlined text-[18px]">logout</span>
+            <span>Keluar</span>
+          </button>
+        `;
+
+        document.getElementById('btn-create-invite')?.addEventListener('click', async (e) => {
+          e.currentTarget.disabled = true;
+          try {
+            const { code, expiresAtMs } = await FirebaseService.createInvite();
+            const resultEl = document.getElementById('invite-result');
+            if (resultEl) {
+              resultEl.innerHTML = `
+                <span class="text-lg font-mono font-bold tracking-widest text-on-surface">${escapeHtml(formatInviteCode(code))}</span>
+                <span class="block text-[10px] text-on-surface-variant">Sekali pakai · berlaku sampai ${new Date(expiresAtMs).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}</span>
+              `;
+            }
+          } catch (err) {
+            alert(err.message || 'Gagal membuat kode undangan.');
+          } finally {
+            e.currentTarget.disabled = false;
+          }
+        });
+
+        document.getElementById('btn-join-household')?.addEventListener('click', async (e) => {
+          const code = document.getElementById('input-invite-code')?.value || '';
+          e.currentTarget.disabled = true;
+          try {
+            const joined = await FirebaseService.joinHousehold(code);
+            await StorageService.refreshAfterHouseholdChange();
+            alert(`Berhasil bergabung ke dapur "${joined?.name || 'keluarga'}". Stok dan catatan sekarang mengikuti dapur tersebut.`);
+            await renderAccountSection();
+          } catch (err) {
+            alert(err.message || 'Gagal bergabung. Periksa lagi kode undangannya.');
+          } finally {
+            e.currentTarget.disabled = false;
+          }
+        });
+
+        document.getElementById('btn-logout')?.addEventListener('click', async () => {
+          try {
+            await FirebaseService.signOutUser();
+          } catch (err) {
+            alert(err.message || 'Gagal keluar. Coba lagi ya.');
+          }
+          await renderAccountSection();
+        });
+      };
+      renderAccountSection();
 
       // Submit Settings Form
       document.getElementById('form-settings')?.addEventListener('submit', (e) => {
